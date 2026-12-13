@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -44,7 +46,7 @@ def parse_timestamp(ts: str):
 def fmt_duration(sec):
     if sec is None:
         return "--:--"
-    sec = int(sec)
+    sec = int(float(sec))
     h, rem = divmod(sec, 3600)
     m, s = divmod(rem, 60)
     if h:
@@ -56,7 +58,86 @@ def sanitize_filename(name: str) -> str:
     name = (name or "").strip()
     name = re.sub(r'[\\/:*?"<>|]+', "_", name)
     name = re.sub(r"\s+", " ", name).strip(" .")
-    return name[:120] or "video"
+    return name[:120] or "clip"
+
+
+def normalize_clips(raw_clips, legacy_start="", legacy_end="", legacy_name=""):
+    """Validate and normalize a list of {start, end, name} clip definitions."""
+    items = []
+    if isinstance(raw_clips, list) and raw_clips:
+        for c in raw_clips:
+            st = (c.get("start") or "").strip()
+            en = (c.get("end") or "").strip()
+            nm = (c.get("name") or "").strip()
+            if not st and not en:
+                continue
+            s_sec = parse_timestamp(st) if st else 0
+            e_sec = parse_timestamp(en) if en else None
+            if e_sec is not None and e_sec <= s_sec:
+                raise ValueError(f"توقيت النهاية ({en}) يجب أن يكون أكبر من البداية ({st or '00:00'}).")
+            items.append({"start": st or "00:00", "end": en, "start_sec": s_sec, "end_sec": e_sec, "name": nm})
+    elif legacy_start or legacy_end:
+        s_sec = parse_timestamp(legacy_start) if legacy_start else 0
+        e_sec = parse_timestamp(legacy_end) if legacy_end else None
+        if e_sec is not None and e_sec <= s_sec:
+            raise ValueError("توقيت النهاية يجب أن يكون أكبر من توقيت البداية.")
+        items.append({
+            "start": legacy_start or "00:00",
+            "end": legacy_end,
+            "start_sec": s_sec,
+            "end_sec": e_sec,
+            "name": legacy_name,
+        })
+    return items
+
+
+def cut_clip_ffmpeg(src_path: str, dst_path: str, start_sec: int, end_sec, mode: str):
+    """Cut a single clip from src_path using ffmpeg.
+    mode: 'premiere' (H.264+AAC), 'copy' (stream copy), or 'mp3' (192k audio).
+    """
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", str(start_sec), "-i", src_path]
+    if end_sec is not None:
+        cmd += ["-t", str(end_sec - start_sec)]
+
+    if mode == "mp3":
+        cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", dst_path]
+    elif mode == "copy":
+        cmd += ["-c", "copy", "-movflags", "+faststart", dst_path]
+    else:
+        # Clean Premiere / CapCut ready MP4
+        cmd += [
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            dst_path,
+        ]
+    subprocess.run(cmd, check=True)
+
+
+def probe_local_media(file_path: str) -> dict:
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-print_format", "json",
+        "-show_format", "-show_streams",
+        file_path,
+    ]
+    out = subprocess.check_output(cmd).decode("utf-8", errors="replace")
+    data = json.loads(out)
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    dur = float(fmt["duration"]) if fmt.get("duration") else None
+    size_mb = round(os.path.getsize(file_path) / (1024 * 1024), 2)
+    res = f"{v_stream.get('width')}×{v_stream.get('height')}" if v_stream and v_stream.get("width") else "ملف صوتي"
+    return {
+        "filename": os.path.basename(file_path),
+        "folder": os.path.dirname(file_path),
+        "duration": dur,
+        "duration_str": fmt_duration(dur),
+        "resolution": res,
+        "size_mb": size_mb,
+        "has_video": v_stream is not None,
+    }
 
 
 def update_job(job_id, **kwargs):
@@ -71,23 +152,27 @@ def run_download_job(job_id: str, params: dict):
     quality = str(params.get("quality", "720"))
     out_dir = (params.get("out_dir") or DEFAULT_OUT_DIR).strip()
     custom_name = (params.get("filename") or "").strip()
-    start_str = (params.get("start_time") or "").strip()
-    end_str = (params.get("end_time") or "").strip()
     premiere_ready = bool(params.get("premiere_ready", False))
+    keep_full = bool(params.get("keep_full", False))
     cookies_path = (params.get("cookies_path") or "").strip()
 
+    temp_dir = None
     try:
         os.makedirs(out_dir, exist_ok=True)
-        start_sec = parse_timestamp(start_str) if start_str else None
-        end_sec = parse_timestamp(end_str) if end_str else None
-        if start_sec is not None and end_sec is not None and end_sec <= start_sec:
-            raise ValueError("توقيت النهاية يجب أن يكون أكبر من توقيت البداية.")
+        clips = normalize_clips(
+            params.get("clips"),
+            params.get("start_time") or "",
+            params.get("end_time") or "",
+            custom_name,
+        )
+        multi_clip = len(clips) >= 2
+        single_clip = len(clips) == 1
 
-        has_range = (start_sec is not None) or (end_sec is not None)
         update_job(job_id, status="downloading", stage="جاري التحضير والتنزيل...", percent=2)
 
         def progress_hook(d):
             st = d.get("status")
+            max_dl_pct = 70.0 if multi_clip else 92.0
             if st == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 downloaded = d.get("downloaded_bytes") or 0
@@ -98,11 +183,17 @@ def run_download_job(job_id: str, params: dict):
                         pct = float(m.group(1))
                 speed = (d.get("_speed_str") or "").strip()
                 eta = (d.get("_eta_str") or "").strip()
+                scaled = round(pct * (max_dl_pct / 100.0), 1)
+                stage_txt = (
+                    "جاري تنزيل الفيديو مرّة واحدة قبل قصّ اللقطات..."
+                    if multi_clip
+                    else "جاري التنزيل..."
+                )
                 update_job(
                     job_id,
                     status="downloading",
-                    stage="جاري التنزيل...",
-                    percent=min(92.0, round(pct, 1)),
+                    stage=stage_txt,
+                    percent=min(max_dl_pct, scaled),
                     speed=speed,
                     eta=eta,
                 )
@@ -111,22 +202,32 @@ def run_download_job(job_id: str, params: dict):
                     job_id,
                     status="processing",
                     stage="جاري الدمج والمعالجة بـ FFmpeg...",
-                    percent=94.0,
+                    percent=max_dl_pct + 2.0,
                     speed="",
                     eta="",
                 )
 
-        # Build output template
-        if custom_name:
-            safe_base = sanitize_filename(custom_name)
-            outtmpl = os.path.join(out_dir, f"{safe_base}.%(ext)s")
+        if multi_clip:
+            dl_dir = out_dir if keep_full else tempfile.mkdtemp(prefix="youtydown_")
+            if not keep_full:
+                temp_dir = dl_dir
+            base_tpl = sanitize_filename(custom_name) if custom_name else "%(title).80s"
+            outtmpl = os.path.join(dl_dir, f"{base_tpl}.%(ext)s")
+        elif single_clip:
+            c = clips[0]
+            if c["name"]:
+                outtmpl = os.path.join(out_dir, f"{sanitize_filename(c['name'])}.%(ext)s")
+            elif custom_name:
+                outtmpl = os.path.join(out_dir, f"{sanitize_filename(custom_name)}.%(ext)s")
+            else:
+                s_lbl = c["start"].replace(":", "-")
+                e_lbl = (c["end"] or "end").replace(":", "-")
+                outtmpl = os.path.join(out_dir, f"%(title).85s [{s_lbl}_{e_lbl}].%(ext)s")
         else:
-            suffix = ""
-            if has_range:
-                s_lbl = (start_str or "00-00").replace(":", "-")
-                e_lbl = (end_str or "end").replace(":", "-")
-                suffix = f" [{s_lbl}_{e_lbl}]"
-            outtmpl = os.path.join(out_dir, f"%(title).90s{suffix}.%(ext)s")
+            if custom_name:
+                outtmpl = os.path.join(out_dir, f"{sanitize_filename(custom_name)}.%(ext)s")
+            else:
+                outtmpl = os.path.join(out_dir, "%(title).95s.%(ext)s")
 
         ydl_opts = {
             "quiet": True,
@@ -144,13 +245,13 @@ def run_download_job(job_id: str, params: dict):
                 raise ValueError(f"ملف الكوكيز غير موجود: {cookies_path}")
             ydl_opts["cookiefile"] = cookies_path
 
-        if has_range:
-            s_val = start_sec if start_sec is not None else 0
-            e_val = end_sec if end_sec is not None else 10**9
-            ydl_opts["download_ranges"] = download_range_func(None, [(s_val, e_val)])
+        if single_clip:
+            c = clips[0]
+            e_val = c["end_sec"] if c["end_sec"] is not None else 10**9
+            ydl_opts["download_ranges"] = download_range_func(None, [(c["start_sec"], e_val)])
             ydl_opts["force_keyframes_at_cuts"] = True
 
-        if mode == "mp3":
+        if mode == "mp3" and not multi_clip:
             ydl_opts["format"] = "bestaudio/best"
             ydl_opts["postprocessors"] = [
                 {
@@ -159,6 +260,8 @@ def run_download_job(job_id: str, params: dict):
                     "preferredquality": "192",
                 }
             ]
+        elif mode == "mp3" and multi_clip:
+            ydl_opts["format"] = "bestaudio/best"
         else:
             if quality == "best":
                 fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
@@ -171,62 +274,103 @@ def run_download_job(job_id: str, params: dict):
             ydl_opts["format"] = fmt
             ydl_opts["merge_output_format"] = "mp4"
 
+        video_title = params.get("title") or custom_name or "video"
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            if not custom_name and info and info.get("title"):
-                update_job(job_id, title=info.get("title"))
-            final_path = None
+            if info and info.get("title"):
+                video_title = info["title"]
+                update_job(job_id, title=video_title)
+            downloaded_path = None
             if info:
                 reqs = info.get("requested_downloads") or []
                 if reqs and reqs[0].get("filepath"):
-                    final_path = reqs[0]["filepath"]
+                    downloaded_path = reqs[0]["filepath"]
                 else:
                     cand = ydl.prepare_filename(info)
-                    if mode == "mp3":
-                        final_path = os.path.splitext(cand)[0] + ".mp3"
+                    if mode == "mp3" and not multi_clip:
+                        downloaded_path = os.path.splitext(cand)[0] + ".mp3"
                     else:
                         mp4_cand = os.path.splitext(cand)[0] + ".mp4"
-                        final_path = mp4_cand if os.path.exists(mp4_cand) else cand
+                        downloaded_path = mp4_cand if os.path.exists(mp4_cand) else cand
 
-        if not final_path or not os.path.exists(final_path):
-            # Fallback: pick newest file in out_dir
+        search_dir = (out_dir if keep_full else temp_dir) if multi_clip else out_dir
+        if not downloaded_path or not os.path.exists(downloaded_path):
             files = [
-                os.path.join(out_dir, f)
-                for f in os.listdir(out_dir)
-                if os.path.isfile(os.path.join(out_dir, f))
+                os.path.join(search_dir, f)
+                for f in os.listdir(search_dir)
+                if os.path.isfile(os.path.join(search_dir, f))
             ]
             if files:
-                final_path = max(files, key=os.path.getmtime)
+                downloaded_path = max(files, key=os.path.getmtime)
 
-        # Optional Premiere/CapCut-ready clean H.264 + AAC transcode
-        if mode == "mp4" and premiere_ready and final_path and os.path.exists(final_path):
-            update_job(
-                job_id,
-                status="processing",
-                stage="جاري التجهيز للمونتاج (H.264 + AAC)...",
-                percent=96.0,
-            )
-            tmp_enc = os.path.splitext(final_path)[0] + "_clean_tmp.mp4"
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", final_path,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                tmp_enc,
-            ]
-            subprocess.run(cmd, check=True)
-            os.replace(tmp_enc, final_path)
+        output_files = []
 
-        size_mb = round(os.path.getsize(final_path) / (1024 * 1024), 2) if final_path and os.path.exists(final_path) else 0
+        if multi_clip:
+            total_c = len(clips)
+            cut_mode = "mp3" if mode == "mp3" else ("premiere" if premiere_ready else "premiere")
+            ext = ".mp3" if mode == "mp3" else ".mp4"
+            base_prefix = sanitize_filename(custom_name or video_title)[:70]
+            for idx, c in enumerate(clips, 1):
+                pct = round(74.0 + (idx - 1) / total_c * 24.0, 1)
+                update_job(
+                    job_id,
+                    status="processing",
+                    stage=f"جاري قصّ اللقطة {idx} من {total_c} محلياً بـ FFmpeg...",
+                    percent=pct,
+                )
+                if c["name"]:
+                    fname = sanitize_filename(c["name"]) + ext
+                else:
+                    s_lbl = c["start"].replace(":", "-")
+                    e_lbl = (c["end"] or "end").replace(":", "-")
+                    fname = f"{idx:02d}_{base_prefix} [{s_lbl}_{e_lbl}]{ext}"
+                dst = os.path.join(out_dir, fname)
+                cut_clip_ffmpeg(downloaded_path, dst, c["start_sec"], c["end_sec"], cut_mode)
+                sz = round(os.path.getsize(dst) / (1024 * 1024), 2)
+                output_files.append({"path": dst, "filename": fname, "size_mb": sz})
+        else:
+            if mode == "mp4" and premiere_ready and downloaded_path and os.path.exists(downloaded_path):
+                update_job(
+                    job_id,
+                    status="processing",
+                    stage="جاري التجهيز للمونتاج (H.264 + AAC)...",
+                    percent=96.0,
+                )
+                tmp_enc = os.path.splitext(downloaded_path)[0] + "_clean_tmp.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-i", downloaded_path,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                        "-c:a", "aac", "-b:a", "192k",
+                        "-movflags", "+faststart",
+                        tmp_enc,
+                    ],
+                    check=True,
+                )
+                os.replace(tmp_enc, downloaded_path)
+            sz = round(os.path.getsize(downloaded_path) / (1024 * 1024), 2) if downloaded_path and os.path.exists(downloaded_path) else 0
+            output_files.append({
+                "path": downloaded_path or "",
+                "filename": os.path.basename(downloaded_path) if downloaded_path else "",
+                "size_mb": sz,
+            })
+
+        total_mb = round(sum(f["size_mb"] for f in output_files), 2)
+        stage_done = (
+            f"تمّ تنزيل وقصّ {len(output_files)} لقطات بنجاح!"
+            if len(output_files) > 1
+            else "تمّ التنزيل بنجاح!"
+        )
         update_job(
             job_id,
             status="done",
-            stage="تمّ التنزيل بنجاح!",
+            stage=stage_done,
             percent=100.0,
-            output_file=final_path,
-            filename=os.path.basename(final_path) if final_path else "",
-            size_mb=size_mb,
+            output_file=output_files[0]["path"] if output_files else "",
+            filename=output_files[0]["filename"] if len(output_files) == 1 else f"{len(output_files)} لقطات مقصوصة",
+            output_files=output_files,
+            size_mb=total_mb,
             speed="",
             eta="",
         )
@@ -235,9 +379,71 @@ def run_download_job(job_id: str, params: dict):
         if "Sign in to confirm" in msg or "not a bot" in msg:
             msg = (
                 "يوتيوب طلب تحقّق ضدّ البوتات (Sign in to confirm you're not a bot). "
-                "يمكنك تزويد الأداة بملف cookies.txt من خيار «إعدادات متقدمة» أو المحاولة لاحقاً."
+                "يمكنك تزويد الأداة بملف cookies.txt من خيار «إعدادات متقدمة» أو استخدام تبويب «قصّ فيديو محلي»."
             )
         update_job(job_id, status="error", stage="فشل التنزيل", error=msg, speed="", eta="")
+    finally:
+        if temp_dir and os.path.isdir(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def run_local_trim_job(job_id: str, params: dict):
+    src_path = (params.get("source_file") or "").strip()
+    out_dir = (params.get("out_dir") or "").strip()
+    cut_mode = (params.get("cut_mode") or "premiere").strip()  # premiere | copy | mp3
+
+    try:
+        if not src_path or not os.path.isfile(src_path):
+            raise ValueError("الملف المحلي غير موجود، الرجاء اختيار فيديو صالح.")
+        if not out_dir:
+            out_dir = os.path.dirname(src_path)
+        os.makedirs(out_dir, exist_ok=True)
+
+        clips = normalize_clips(params.get("clips"))
+        if not clips:
+            raise ValueError("الرجاء إضافة توقيت واحد على الأقل (من / إلى) للقصّ.")
+
+        src_base = sanitize_filename(os.path.splitext(os.path.basename(src_path))[0])[:70]
+        src_ext = os.path.splitext(src_path)[1].lower() or ".mp4"
+        out_ext = ".mp3" if cut_mode == "mp3" else (src_ext if cut_mode == "copy" else ".mp4")
+
+        total_c = len(clips)
+        output_files = []
+        for idx, c in enumerate(clips, 1):
+            pct = round(10.0 + (idx - 1) / total_c * 85.0, 1)
+            update_job(
+                job_id,
+                status="processing",
+                stage=f"جاري قصّ اللقطة {idx} من {total_c} محلياً...",
+                percent=pct,
+            )
+            if c["name"]:
+                fname = sanitize_filename(c["name"]) + out_ext
+            else:
+                s_lbl = c["start"].replace(":", "-")
+                e_lbl = (c["end"] or "end").replace(":", "-")
+                fname = f"{idx:02d}_{src_base} [{s_lbl}_{e_lbl}]{out_ext}"
+            dst = os.path.join(out_dir, fname)
+            if os.path.abspath(dst) == os.path.abspath(src_path):
+                dst = os.path.join(out_dir, f"cut_{fname}")
+                fname = os.path.basename(dst)
+            cut_clip_ffmpeg(src_path, dst, c["start_sec"], c["end_sec"], cut_mode)
+            sz = round(os.path.getsize(dst) / (1024 * 1024), 2)
+            output_files.append({"path": dst, "filename": fname, "size_mb": sz})
+
+        total_mb = round(sum(f["size_mb"] for f in output_files), 2)
+        update_job(
+            job_id,
+            status="done",
+            stage=f"تمّ قصّ {len(output_files)} لقطة محلياً بنجاح!",
+            percent=100.0,
+            output_file=output_files[0]["path"],
+            filename=output_files[0]["filename"] if len(output_files) == 1 else f"{len(output_files)} لقطات مقصوصة",
+            output_files=output_files,
+            size_mb=total_mb,
+        )
+    except Exception as exc:
+        update_job(job_id, status="error", stage="فشل القصّ المحلي", error=str(exc))
 
 
 def pick_folder_dialog(initial_dir: str):
@@ -255,17 +461,14 @@ def pick_folder_dialog(initial_dir: str):
     return chosen or ""
 
 
-def pick_file_dialog():
+def pick_file_dialog(title: str, filetypes):
     import tkinter as tk
     from tkinter import filedialog
 
     root = tk.Tk()
     root.withdraw()
     root.attributes("-topmost", True)
-    chosen = filedialog.askopenfilename(
-        title="اختر ملف cookies.txt",
-        filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
-    )
+    chosen = filedialog.askopenfilename(title=title, filetypes=filetypes)
     root.destroy()
     return chosen or ""
 
@@ -360,7 +563,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 if "Sign in to confirm" in msg or "not a bot" in msg:
                     msg = (
                         "يوتيوب طلب تحقّق ضدّ البوتات (Sign in to confirm you're not a bot). "
-                        "أضف ملف cookies.txt من «إعدادات متقدمة» أو أعد المحاولة لاحقاً."
+                        "أضف ملف cookies.txt من «إعدادات متقدمة» أو استخدم تبويب «قصّ فيديو محلي»."
                     )
                 self._send_json(500, {"error": msg})
             return
@@ -372,18 +575,28 @@ class AppHandler(BaseHTTPRequestHandler):
                 if not url:
                     self._send_json(400, {"error": "الرجاء إدخال رابط الفيديو."})
                     return
+                clips = normalize_clips(
+                    body.get("clips"),
+                    body.get("start_time") or "",
+                    body.get("end_time") or "",
+                    body.get("filename") or "",
+                )
+                if len(clips) >= 2:
+                    range_lbl = f"{len(clips)} لقطات من نفس الفيديو"
+                elif len(clips) == 1:
+                    range_lbl = f"{clips[0]['start']} → {clips[0]['end'] or 'النهاية'}"
+                else:
+                    range_lbl = "كامل الفيديو"
+
                 job_id = uuid.uuid4().hex[:10]
                 job = {
                     "id": job_id,
+                    "kind": "download",
                     "url": url,
                     "title": (body.get("title") or body.get("filename") or url)[:100],
                     "mode": body.get("mode", "mp4"),
                     "quality": str(body.get("quality", "720")),
-                    "range": (
-                        f"{body.get('start_time') or '00:00'} → {body.get('end_time') or 'النهاية'}"
-                        if (body.get("start_time") or body.get("end_time"))
-                        else "كامل الفيديو"
-                    ),
+                    "range": range_lbl,
                     "out_dir": (body.get("out_dir") or DEFAULT_OUT_DIR).strip(),
                     "status": "queued",
                     "stage": "في قائمة الانتظار...",
@@ -391,6 +604,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "speed": "",
                     "eta": "",
                     "output_file": "",
+                    "output_files": [],
                     "filename": "",
                     "size_mb": 0,
                     "error": "",
@@ -402,7 +616,67 @@ class AppHandler(BaseHTTPRequestHandler):
                 t.start()
                 self._send_json(200, {"job_id": job_id, "job": job})
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/local-info":
+            try:
+                body = self._read_json()
+                path = (body.get("path") or "").strip()
+                if not path or not os.path.isfile(path):
+                    self._send_json(400, {"error": "الملف غير موجود."})
+                    return
+                self._send_json(200, probe_local_media(path))
+            except Exception as exc:
+                self._send_json(500, {"error": f"تعذّرت قراءة معلومات الملف: {exc}"})
+            return
+
+        if parsed.path == "/api/trim-local":
+            try:
+                body = self._read_json()
+                src = (body.get("source_file") or "").strip()
+                if not src or not os.path.isfile(src):
+                    self._send_json(400, {"error": "الرجاء اختيار ملف فيديو أو صوت صالح أولاً."})
+                    return
+                clips = normalize_clips(body.get("clips"))
+                if not clips:
+                    self._send_json(400, {"error": "الرجاء إضافة توقيت واحد على الأقل (من / إلى) للقصّ."})
+                    return
+                cut_mode = body.get("cut_mode", "premiere")
+                out_dir = (body.get("out_dir") or os.path.dirname(src)).strip()
+                mode_labels = {"premiere": "MP4 مونتاج", "copy": "نسخ سريع", "mp3": "MP3 صوت"}
+                job_id = uuid.uuid4().hex[:10]
+                job = {
+                    "id": job_id,
+                    "kind": "local_trim",
+                    "title": f"✂️ {os.path.basename(src)}",
+                    "mode": "mp3" if cut_mode == "mp3" else "mp4",
+                    "quality": mode_labels.get(cut_mode, "قصّ محلي"),
+                    "range": (
+                        f"{len(clips)} لقطات محلية"
+                        if len(clips) > 1
+                        else f"{clips[0]['start']} → {clips[0]['end'] or 'النهاية'}"
+                    ),
+                    "out_dir": out_dir,
+                    "status": "queued",
+                    "stage": "جاري تحضير القصّ المحلي...",
+                    "percent": 5.0,
+                    "speed": "",
+                    "eta": "",
+                    "output_file": "",
+                    "output_files": [],
+                    "filename": "",
+                    "size_mb": 0,
+                    "error": "",
+                    "created_at": time.time(),
+                }
+                with jobs_lock:
+                    jobs[job_id] = job
+                t = threading.Thread(target=run_local_trim_job, args=(job_id, body), daemon=True)
+                t.start()
+                self._send_json(200, {"job_id": job_id, "job": job})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
             return
 
         if parsed.path == "/api/open-folder":
@@ -431,7 +705,24 @@ class AppHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/pick-cookies":
             try:
-                chosen = pick_file_dialog()
+                chosen = pick_file_dialog(
+                    "اختر ملف cookies.txt",
+                    [("Text files", "*.txt"), ("All files", "*.*")],
+                )
+                self._send_json(200, {"path": chosen})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/pick-video":
+            try:
+                chosen = pick_file_dialog(
+                    "اختر ملف فيديو أو صوت للقصّ",
+                    [
+                        ("Media files", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.mp3 *.m4a *.wav"),
+                        ("All files", "*.*"),
+                    ],
+                )
                 self._send_json(200, {"path": chosen})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
