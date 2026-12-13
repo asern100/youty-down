@@ -1,0 +1,13 @@
+libs/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+cookies.txt
+*.mp4
+*.mp3
+*.webm
+*.part
+.DS_Store
+Thumbs.db
