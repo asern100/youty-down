@@ -406,6 +406,148 @@
       padding: 8px 10px;
       border-radius: 8px;
     }
+
+    /* In-app Folder & File Browser Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 9, 18, 0.78);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 999;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal-box {
+      width: 100%;
+      max-width: 680px;
+      max-height: 86vh;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .modal-head h3 { font-size: 15.5px; font-weight: 700; }
+
+    .modal-body {
+      padding: 14px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: hidden;
+      flex: 1;
+    }
+
+    .fs-shortcuts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .fs-chip {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .fs-chip:hover { border-color: var(--accent); color: var(--accent); }
+
+    .fs-nav-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .fs-nav-row input { flex: 1; min-width: 0; padding: 8px 11px; font-size: 13px; }
+
+    .fs-list {
+      flex: 1;
+      min-height: 220px;
+      max-height: 360px;
+      overflow-y: auto;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .fs-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13.5px;
+      color: var(--text);
+      background: transparent;
+      border: 1px solid transparent;
+      width: 100%;
+      text-align: right;
+    }
+    .fs-item:hover {
+      background: var(--surface-2);
+      border-color: var(--border);
+    }
+    .fs-item .fs-name {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .fs-item .fs-meta { font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
+
+    .modal-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #172338;
+      color: var(--text);
+      border: 1px solid var(--accent);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.45);
+      display: none;
+      z-index: 1200;
+    }
+    .toast.show { display: block; }
+    .toast.err { border-color: var(--danger); color: #fca5a5; }
   </style>
 </head>
 <body>
@@ -502,6 +644,7 @@
             <label>مسار ملف cookies.txt (تصدير يدوي من متصفّحك عند الحاجة)</label>
             <div class="path-row">
               <input id="cookiesPath" class="ltr" type="text" placeholder="اتركه فارغاً في الاستخدام العادي" />
+              <input id="cookiesFileInput" type="file" accept=".txt" style="display:none;" onchange="handleCookiesUpload(this)" />
               <button class="btn-secondary" type="button" onclick="pickCookies()">📄 اختيار ملف</button>
             </div>
           </div>
@@ -565,6 +708,38 @@
       </div>
     </div>
   </div>
+
+  <!-- IN-APP FOLDER & FILE BROWSER MODAL -->
+  <div id="fsModal" class="modal-backdrop" onclick="if(event.target===this) closeFsModal()">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="fsModalTitle">📁 اختيار مجلد الحفظ</h3>
+        <button class="btn-secondary" type="button" style="padding:5px 10px;" onclick="closeFsModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="fsShortcuts" class="fs-shortcuts"></div>
+        <div class="fs-nav-row">
+          <button class="btn-secondary" type="button" style="padding:8px 11px;" onclick="fsGoParent()" title="المجلد الأب">⬆️ أعلى</button>
+          <input id="fsPathInput" class="ltr" type="text" onkeydown="if(event.key==='Enter') loadFsDir(this.value)" />
+          <button class="btn-secondary" type="button" style="padding:8px 11px;" onclick="loadFsDir(document.getElementById('fsPathInput').value)">انتقال</button>
+        </div>
+        <div id="fsError" class="alert"></div>
+        <div id="fsList" class="fs-list"></div>
+      </div>
+      <div class="modal-foot">
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="fsNewFolderBtn" class="btn-secondary" type="button" style="padding:8px 12px; font-size:12.5px;" onclick="fsCreateFolder()">➕ مجلد جديد</button>
+          <button class="btn-secondary" type="button" style="padding:8px 12px; font-size:12.5px;" onclick="fsOpenNativeDialog()">🪟 نافذة ويندوز</button>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-secondary" type="button" style="padding:8px 14px;" onclick="closeFsModal()">إلغاء</button>
+          <button id="fsSelectFolderBtn" class="btn-primary" type="button" style="padding:9px 16px;" onclick="confirmFsFolder()">✅ اختيار هذا المجلد</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
 
   <script>
     let selectedMode = "mp4";
@@ -771,13 +946,149 @@
       }
     }
 
-    async function pickLocalVideo() {
-      const res = await fetch("/api/pick-video", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const data = await res.json();
-      if (data.path) {
-        document.getElementById("localFileInput").value = data.path;
-        await probeLocalFile();
+    let fsState = { mode: "folder", targetInputId: "", currentPath: "", parentPath: "", onPicked: null };
+    let toastTimer = null;
+
+    function showToast(msg, isErr = false) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.className = "toast show" + (isErr ? " err" : "");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { t.className = "toast"; }, 3000);
+    }
+
+    async function openFsModal(mode, targetInputId, title, onPicked = null) {
+      fsState = { mode, targetInputId, currentPath: "", parentPath: "", onPicked };
+      document.getElementById("fsModalTitle").textContent = title;
+      document.getElementById("fsSelectFolderBtn").style.display = mode === "folder" ? "inline-flex" : "none";
+      document.getElementById("fsNewFolderBtn").style.display = mode === "folder" ? "inline-flex" : "none";
+      document.getElementById("fsModal").classList.add("open");
+      const startVal = targetInputId ? document.getElementById(targetInputId).value.trim() : "";
+      await loadFsDir(startVal);
+    }
+
+    function closeFsModal() {
+      document.getElementById("fsModal").classList.remove("open");
+    }
+
+    async function loadFsDir(path) {
+      showBoxError("fsError", "");
+      const list = document.getElementById("fsList");
+      list.innerHTML = `<div class="empty-state">⏳ جاري التحميل...</div>`;
+      try {
+        const res = await fetch("/api/list-dir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: path || "", mode: fsState.mode })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showBoxError("fsError", data.error || "تعذّر فتح هذا المسار.");
+          list.innerHTML = "";
+          return;
+        }
+        fsState.currentPath = data.path;
+        fsState.parentPath = data.parent || "";
+        document.getElementById("fsPathInput").value = data.path;
+
+        const sc = document.getElementById("fsShortcuts");
+        const chips = [];
+        (data.shortcuts || []).forEach(s => {
+          chips.push(`<button type="button" class="fs-chip" onclick='loadFsDir(${JSON.stringify(s.path)})'>${esc(s.label)}</button>`);
+        });
+        (data.drives || []).forEach(d => {
+          chips.push(`<button type="button" class="fs-chip ltr" onclick='loadFsDir(${JSON.stringify(d)})'>💾 ${esc(d)}</button>`);
+        });
+        sc.innerHTML = chips.join("");
+
+        const entries = data.entries || [];
+        if (!entries.length) {
+          list.innerHTML = `<div class="empty-state">${fsState.mode === "folder" ? "لا توجد مجلدات فرعية هنا — يمكنك اختيار هذا المجلد مباشرة." : "لا توجد ملفات مطابقة داخل هذا المجلد."}</div>`;
+          return;
+        }
+        list.innerHTML = entries.map(e => {
+          if (e.is_dir) {
+            return `<button type="button" class="fs-item" onclick='loadFsDir(${JSON.stringify(e.path)})'>
+              <span class="fs-name">📁 <span>${esc(e.name)}</span></span>
+              <span class="fs-meta">فتح ◂</span>
+            </button>`;
+          }
+          return `<button type="button" class="fs-item" onclick='selectFsFile(${JSON.stringify(e.path)})'>
+            <span class="fs-name">🎬 <span>${esc(e.name)}</span></span>
+            <span class="fs-meta">${e.size_mb != null ? e.size_mb + " MB" : ""}</span>
+          </button>`;
+        }).join("");
+      } catch (_) {
+        showBoxError("fsError", "خطأ في الاتصال بالخادم المحلي.");
+        list.innerHTML = "";
       }
+    }
+
+    function fsGoParent() {
+      if (fsState.parentPath) loadFsDir(fsState.parentPath);
+    }
+
+    async function fsCreateFolder() {
+      const name = prompt("اكتب اسم المجلد الجديد:");
+      if (!name || !name.trim()) return;
+      try {
+        const res = await fetch("/api/mkdir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parent: fsState.currentPath, name: name.trim() })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showBoxError("fsError", data.error || "تعذّر إنشاء المجلد.");
+          return;
+        }
+        await loadFsDir(data.path);
+      } catch (_) {
+        showBoxError("fsError", "خطأ في إنشاء المجلد.");
+      }
+    }
+
+    function applyPickedPath(chosen) {
+      if (!chosen) return;
+      if (fsState.targetInputId) {
+        document.getElementById(fsState.targetInputId).value = chosen;
+        if (fsState.targetInputId === "outDir") localStorage.setItem("pure_dl_out_dir", chosen);
+        if (fsState.targetInputId === "cookiesPath") localStorage.setItem("pure_dl_cookies", chosen);
+      }
+      closeFsModal();
+      showToast("✅ تمّ اختيار المسار بنجاح");
+      if (typeof fsState.onPicked === "function") fsState.onPicked(chosen);
+    }
+
+    function confirmFsFolder() {
+      if (fsState.currentPath) applyPickedPath(fsState.currentPath);
+    }
+
+    function selectFsFile(filePath) {
+      applyPickedPath(filePath);
+    }
+
+    async function fsOpenNativeDialog() {
+      try {
+        const ep = fsState.mode === "folder" ? "/api/pick-folder" : (fsState.mode === "media" ? "/api/pick-video" : "/api/pick-cookies");
+        const res = await fetch(ep, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current: fsState.currentPath })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showBoxError("fsError", data.error || "تعذّر فتح نافذة ويندوز.");
+          return;
+        }
+        if (data.path) applyPickedPath(data.path);
+      } catch (_) {
+        showBoxError("fsError", "تعذّر فتح نافذة ويندوز.");
+      }
+    }
+
+    function pickLocalVideo() {
+      openFsModal("media", "localFileInput", "🎬 اختر ملف فيديو أو صوت من جهازك", () => probeLocalFile());
     }
 
     async function probeLocalFile() {
@@ -849,44 +1160,69 @@
       }
     }
 
-    async function pickFolder(inputId) {
-      const current = document.getElementById(inputId).value.trim();
-      const res = await fetch("/api/pick-folder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ current })
-      });
-      const data = await res.json();
-      if (data.path) {
-        document.getElementById(inputId).value = data.path;
-        if (inputId === "outDir") localStorage.setItem("pure_dl_out_dir", data.path);
-      }
+    function pickFolder(inputId) {
+      openFsModal("folder", inputId, "📁 اختر مجلد الحفظ");
     }
 
-    async function pickCookies() {
-      const res = await fetch("/api/pick-cookies", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const data = await res.json();
-      if (data.path) {
+    function pickCookies() {
+      document.getElementById("cookiesFileInput").click();
+    }
+
+    async function handleCookiesUpload(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        const content = await file.text();
+        const res = await fetch("/api/upload-cookies", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showBoxError("errorBox", data.error || "تعذّر حفظ ملف الكوكيز.");
+          return;
+        }
         document.getElementById("cookiesPath").value = data.path;
         localStorage.setItem("pure_dl_cookies", data.path);
+        showToast("✅ تمّ تحميل ملف cookies.txt بنجاح");
+      } catch (_) {
+        showBoxError("errorBox", "تعذّرت قراءة ملف الكوكيز.");
+      } finally {
+        input.value = "";
       }
     }
 
     async function openFolderFrom(inputId) {
       const folder_path = document.getElementById(inputId).value.trim();
-      await fetch("/api/open-folder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folder_path })
-      });
+      try {
+        const res = await fetch("/api/open-folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folder_path })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || "تعذّر فتح المجلد", true);
+        } else {
+          showToast("📂 تمّ فتح المجلد في Explorer");
+        }
+      } catch (_) {
+        showToast("خطأ في الاتصال بالخادم المحلي", true);
+      }
     }
 
     async function revealFile(file_path, folder_path) {
-      await fetch("/api/open-folder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file_path, folder_path })
-      });
+      try {
+        const res = await fetch("/api/open-folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file_path, folder_path })
+        });
+        if (!res.ok) showToast("تعذّر فتح موقع الملف", true);
+      } catch (_) {
+        showToast("خطأ في الاتصال بالخادم المحلي", true);
+      }
     }
 
     function esc(s) {

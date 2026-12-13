@@ -446,31 +446,126 @@ def run_local_trim_job(job_id: str, params: dict):
         update_job(job_id, status="error", stage="فشل القصّ المحلي", error=str(exc))
 
 
-def pick_folder_dialog(initial_dir: str):
-    import tkinter as tk
-    from tkinter import filedialog
+MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".mp3", ".m4a", ".wav", ".flac", ".ogg"}
 
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    chosen = filedialog.askdirectory(
-        initialdir=initial_dir if os.path.isdir(initial_dir) else os.path.expanduser("~"),
-        title="اختر مجلد الحفظ",
+
+def get_windows_drives():
+    if os.name != "nt":
+        return ["/"]
+    drives = []
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        d = f"{ch}:\\"
+        if os.path.exists(d):
+            drives.append(d)
+    return drives
+
+
+def get_quick_shortcuts():
+    home = os.path.expanduser("~")
+    candidates = [
+        ("⬇️ التنزيلات", os.path.join(home, "Downloads")),
+        ("📄 المستندات", os.path.join(home, "Documents")),
+        ("🖥️ سطح المكتب", os.path.join(home, "Desktop")),
+        ("🏠 الرئيسية", home),
+    ]
+    return [{"label": lbl, "path": p} for lbl, p in candidates if os.path.isdir(p)]
+
+
+def list_directory(path: str, mode: str = "folder") -> dict:
+    target = (path or "").strip()
+    if target and os.path.isfile(target):
+        target = os.path.dirname(target)
+    if not target or not os.path.isdir(target):
+        target = DEFAULT_OUT_DIR if os.path.isdir(DEFAULT_OUT_DIR) else os.path.expanduser("~")
+    target = os.path.abspath(target)
+
+    parent = os.path.dirname(target)
+    if parent == target:
+        parent = ""
+
+    dirs = []
+    files = []
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or name in ("$RECYCLE.BIN", "System Volume Information"):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                if is_dir:
+                    dirs.append({"name": name, "path": entry.path, "is_dir": True, "size_mb": None})
+                elif mode != "folder":
+                    ext = os.path.splitext(name)[1].lower()
+                    if mode == "media" and ext not in MEDIA_EXTS:
+                        continue
+                    if mode == "cookies" and ext != ".txt":
+                        continue
+                    try:
+                        sz = round(entry.stat().st_size / (1024 * 1024), 2)
+                    except OSError:
+                        sz = 0
+                    files.append({"name": name, "path": entry.path, "is_dir": False, "size_mb": sz})
+    except PermissionError:
+        raise ValueError("لا توجد صلاحية لقراءة هذا المجلد.")
+
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    return {
+        "path": target,
+        "parent": parent,
+        "drives": get_windows_drives(),
+        "shortcuts": get_quick_shortcuts(),
+        "entries": dirs + files,
+    }
+
+
+def _run_ps_dialog(ps_script: str) -> str:
+    """Run a Windows STA PowerShell dialog in a subprocess (thread-safe)."""
+    if os.name != "nt":
+        return ""
+    wrapped = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + ps_script
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", wrapped],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
     )
-    root.destroy()
-    return chosen or ""
+    return (res.stdout or "").strip()
 
 
-def pick_file_dialog(title: str, filetypes):
-    import tkinter as tk
-    from tkinter import filedialog
+def pick_folder_dialog(initial_dir: str):
+    start_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else os.path.expanduser("~")
+    escaped = start_dir.replace("'", "''")
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$dlg.Description = 'اختر مجلد الحفظ'; "
+        f"$dlg.SelectedPath = '{escaped}'; "
+        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }; "
+        "$owner.Dispose()"
+    )
+    return _run_ps_dialog(ps)
 
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    chosen = filedialog.askopenfilename(title=title, filetypes=filetypes)
-    root.destroy()
-    return chosen or ""
+
+def pick_file_dialog(title: str, filter_str: str):
+    t_esc = title.replace("'", "''")
+    f_esc = filter_str.replace("'", "''")
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+        "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+        f"$dlg.Title = '{t_esc}'; "
+        f"$dlg.Filter = '{f_esc}'; "
+        "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }; "
+        "$owner.Dispose()"
+    )
+    return _run_ps_dialog(ps)
 
 
 class AppHandler(BaseHTTPRequestHandler):
@@ -679,16 +774,59 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
             return
 
+        if parsed.path == "/api/list-dir":
+            try:
+                body = self._read_json()
+                data = list_directory(body.get("path") or "", body.get("mode") or "folder")
+                self._send_json(200, data)
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/mkdir":
+            try:
+                body = self._read_json()
+                parent = (body.get("parent") or "").strip()
+                name = sanitize_filename(body.get("name") or "")
+                if not parent or not os.path.isdir(parent):
+                    self._send_json(400, {"error": "المجلد الأب غير موجود."})
+                    return
+                if not name:
+                    self._send_json(400, {"error": "الرجاء كتابة اسم المجلد الجديد."})
+                    return
+                new_path = os.path.join(parent, name)
+                os.makedirs(new_path, exist_ok=True)
+                self._send_json(200, {"path": new_path})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
+        if parsed.path == "/api/upload-cookies":
+            try:
+                body = self._read_json()
+                content = body.get("content") or ""
+                if not content.strip():
+                    self._send_json(400, {"error": "ملف الكوكيز فارغ."})
+                    return
+                dst = os.path.join(BASE_DIR, ".local_cookies.txt")
+                with open(dst, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+                self._send_json(200, {"path": dst})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
         if parsed.path == "/api/open-folder":
             try:
                 body = self._read_json()
                 file_path = (body.get("file_path") or "").strip()
                 folder_path = (body.get("folder_path") or "").strip()
                 if file_path and os.path.exists(file_path):
-                    subprocess.Popen(["explorer", "/select,", os.path.normpath(file_path)])
-                elif folder_path:
-                    os.makedirs(folder_path, exist_ok=True)
-                    os.startfile(os.path.normpath(folder_path))
+                    subprocess.Popen(["explorer.exe", "/select,", os.path.normpath(file_path)])
+                else:
+                    target = folder_path or DEFAULT_OUT_DIR
+                    os.makedirs(target, exist_ok=True)
+                    subprocess.Popen(["explorer.exe", os.path.normpath(target)])
                 self._send_json(200, {"ok": True})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
@@ -707,7 +845,7 @@ class AppHandler(BaseHTTPRequestHandler):
             try:
                 chosen = pick_file_dialog(
                     "اختر ملف cookies.txt",
-                    [("Text files", "*.txt"), ("All files", "*.*")],
+                    "Text files (*.txt)|*.txt|All files (*.*)|*.*",
                 )
                 self._send_json(200, {"path": chosen})
             except Exception as exc:
@@ -718,10 +856,7 @@ class AppHandler(BaseHTTPRequestHandler):
             try:
                 chosen = pick_file_dialog(
                     "اختر ملف فيديو أو صوت للقصّ",
-                    [
-                        ("Media files", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.mp3 *.m4a *.wav"),
-                        ("All files", "*.*"),
-                    ],
+                    "Media files (*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.mp3;*.m4a;*.wav)|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.mp3;*.m4a;*.wav|All files (*.*)|*.*",
                 )
                 self._send_json(200, {"path": chosen})
             except Exception as exc:
