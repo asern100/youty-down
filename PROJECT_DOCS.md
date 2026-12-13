@@ -6,7 +6,7 @@
 
 ## 1. لمحة سريعة عن المشروع
 - **الهدف:** بديل محلي نقيّ 100% و**بدون أي إعلانات** لمواقع تنزيل الفيديوهات (مثل `genyt.net`)، مخصّص لصنّاع المحتوى لتنزيل الفيديوهات/الصوتيات وقصّ اللقطات بدقّة جاهزة مباشرة للمونتاج (`Premiere Pro` / `CapCut`).
-- **المسار المحلي:** `C:\Users\dell\.gemini\antigravity\scratch\youty-down`
+- **المسار المحلي:** `C:\Users\dell\Documents\youty-down`
 - **مستودع GitHub:** https://github.com/asern100/youty-down (`main`)
 - **العنوان المحلي:** `http://127.0.0.1:8787`
 - **المتطلبات:** Python 3.10+، `yt-dlp`، و`FFmpeg` / `ffprobe` (في `PATH`).
@@ -78,10 +78,10 @@
 ## 5. طريقة التشغيل والاختبار
 ```powershell
 # التشغيل العادي (يفتح المتصفح تلقائياً):
-python "C:\Users\dell\.gemini\antigravity\scratch\youty-down\app.py"
+python "C:\Users\dell\Documents\youty-down\app.py"
 
 # التشغيل في الخلفية بدون فتح متصفح:
-python "C:\Users\dell\.gemini\antigravity\scratch\youty-down\app.py" --no-browser
+python "C:\Users\dell\Documents\youty-down\app.py" --no-browser
 ```
 
 ---
