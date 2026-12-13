@@ -13,7 +13,7 @@
 - **Multi-Clip Trimmer (`قصّ عدّة لقطات من نفس الفيديو`)** — أضف عدّة توقيتات (`04:06-04:38`, `10:05-11:00`, ...) فينزّل الفيديو **مرّة واحدة فقط** ثم يقصّ كل اللقطات محلياً بـ FFmpeg.
 - **Offline Local Video Trimmer (`✂️ قصّ فيديو محلي`)** — قصّ أي فيديو أو ملف صوتي موجود على جهازك محلياً 100% بدون إنترنت (بوضع `MP4 مونتاج` أو `نسخ سريع` أو `MP3`).
 - **Edit-Ready Mode (Premiere / CapCut)** — خيار ترميز نظيف (`H.264 + AAC + faststart`) جاهز مباشرة لبرامج المونتاج.
-- **Custom Save Folder & Explorer Integration** — اختيار مجلد الحفظ بضغطة زر مع زر «إظهار الملف» في Windows Explorer.
+- **Built-In Folder & File Browser + Explorer Integration** — مستعرض مجلدات وملفات مدمج مباشرة داخل الواجهة (اختصارات سريعة، الأقراص، إنشاء مجلد جديد، مع خيار نافذة ويندوز الأصلية) + رفع مباشر لملف `cookies.txt` من المتصفّح + زر «إظهار الملف» في Windows Explorer.
 - **Zero Heavy Framework Dependencies** — مبني بمكتبات Python القياسية (`ThreadingHTTPServer`) + `yt-dlp` فقط.
 
 ---
